@@ -1,4 +1,4 @@
-import { getWallLayout } from '../src/game/mapLayouts.ts'
+import { enemySpawnAnchors, getWallLayout } from '../src/game/mapLayouts.ts'
 
 const WORLD_W = 1280
 const WORLD_H = 720
@@ -45,18 +45,18 @@ const pathExists = (levelId, start, end) => {
 }
 
 const playerSpawn = { x: 258, y: 550 }
-const enemySpawns = [{ x: 920, y: 115 }, { x: 1080, y: 180 }, { x: 700, y: 80 }]
 const unreachable = []
 
 for (const levelId of [1, 2, 3, 4, 5, 6]) {
-  for (const spawn of enemySpawns) {
-    if (!pathExists(levelId, playerSpawn, spawn) || !pathExists(levelId, spawn, playerSpawn)) unreachable.push({ levelId, spawn })
+  const reachableAnchors = enemySpawnAnchors.filter((spawn) => pathExists(levelId, playerSpawn, spawn) && pathExists(levelId, spawn, playerSpawn))
+  if (reachableAnchors.length < 8) {
+    unreachable.push({ levelId, reachableAnchors: reachableAnchors.length })
   }
 }
 
 if (unreachable.length) {
-  console.error('存在无法在玩家与敌军出生区之间双向抵达的关卡：', unreachable)
+  console.error('存在可双向抵达的敌军出生锚点不足 8 个的关卡：', unreachable)
   process.exit(1)
 }
 
-console.log('全关卡连通性验证通过：第 1—5 关及无尽模式均可在玩家与敌军出生区之间双向抵达。')
+console.log('全关卡连通性验证通过：第 1—5 关及无尽模式均保留至少 8 个可双向抵达的敌军出生锚点；运行时会补充可达网格点以完成分散出生。')

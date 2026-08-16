@@ -1,5 +1,5 @@
 import { getLevel, type EnemyType } from './levels'
-import { getWallLayout } from './mapLayouts'
+import { enemySpawnAnchors, getWallLayout } from './mapLayouts'
 import type { BattleResult, BattleSnapshot, Unit, Weapon } from './types'
 
 const WORLD_W = 1280
@@ -12,10 +12,13 @@ type ProjectileKind = Weapon | 'laser' | 'scatter' | 'ricochet'
 type Shell = { x: number; y: number; vx: number; vy: number; team: 'player' | 'enemy'; weapon: ProjectileKind; ttl: number; damage: number; baseDamage: number; radius: number; bounces: number; maxBounces: number; piercesWalls: boolean }
 type Particle = { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; color: string; size: number }
 type Explosion = { x: number; y: number; life: number; maxLife: number; maxRadius: number; heavy: boolean }
+type SpawnSignal = { x: number; y: number; type: EnemyType; life: number; maxLife: number }
+type WeaponSignal = { weapon: Weapon; life: number; maxLife: number }
 type Point = { x: number; y: number }
 type NavRoute = { key: string; expiresAt: number; points: Point[] }
 type TacticalProfile = { preferredRange: number; minRange: number; maxRange: number; flankAngle: number; requiresLine: boolean }
-type PatrolRoute = { points: Point[]; index: number }
+type PatrolRoute = { points: Point[]; index: number; stalledFor: number; lastPosition: Point }
+type PendingSpawn = { type: EnemyType; position: Point; warningAt: number; readyAt: number; confirmed: boolean }
 
 export class BattleEngine {
   private canvas: HTMLCanvasElement
@@ -36,14 +39,20 @@ export class BattleEngine {
   private shells: Shell[] = []
   private particles: Particle[] = []
   private explosions: Explosion[] = []
+  private spawnSignals: SpawnSignal[] = []
+  private weaponSignal: WeaponSignal | null = null
   private weapon: Weapon = 'cannon'
   private unlockedWeapons = 1
   private wave = 1
+  private waveDeployed = 0
+  private waveTotal = 0
   private pendingWaveAt: number | null = null
   private playerVelocity = { x: 0, y: 0 }
   private enemyRoutes = new Map<string, NavRoute>()
   private patrolRoutes = new Map<string, PatrolRoute>()
+  private pendingEnemySpawns: PendingSpawn[] = []
   private destroyed = 0
+  private shake = 0
   private snapshotAt = 0
   private onSnapshot: (snapshot: BattleSnapshot) => void
   private onResult: (result: BattleResult) => void
@@ -150,13 +159,18 @@ export class BattleEngine {
     this.shells = []
     this.particles = []
     this.explosions = []
+    this.spawnSignals = []
+    this.weaponSignal = null
     this.walls = this.createWalls(levelId)
     this.patrolRoutes.clear()
+    this.pendingEnemySpawns = []
     this.elapsed = 0
     this.ended = false
     this.paused = true
     this.destroyed = 0
     this.wave = 1
+    this.waveDeployed = 0
+    this.waveTotal = 0
     this.pendingWaveAt = null
     this.playerVelocity = { x: 0, y: 0 }
     this.enemyRoutes.clear()
@@ -183,6 +197,7 @@ export class BattleEngine {
     const needed = weapon === 'cannon' ? 1 : weapon === 'grenade' ? 2 : 3
     if (needed > this.unlockedWeapons) return
     this.weapon = weapon
+    this.weaponSignal = { weapon, life: .7, maxLife: .7 }
     this.onSound?.('select')
     this.emitSnapshot(weapon === 'cannon' ? '训练主炮已就绪' : weapon === 'grenade' ? '爆破榴弹已就绪' : '战术脉冲弹已就绪')
   }
@@ -219,14 +234,94 @@ export class BattleEngine {
     const plan = level.id === 6
       ? Array.from({ length: Math.min(3 + this.wave * 2, 14) }, (_, index) => level.enemyPlan[index % level.enemyPlan.length])
       : this.getWaveUnits(level.enemyPlan)
+    const spawnPositions = this.getWaveSpawnPositions(plan.length)
+    this.waveTotal = plan.length
+    this.waveDeployed = 0
     plan.forEach((type, index) => {
-      const side = index % 3
-      const x = side === 0 ? 920 + (index % 2) * 135 : side === 1 ? 1080 : 700 + (index % 3) * 120
-      const y = side === 0 ? 115 + index * 55 : side === 1 ? 180 + (index % 4) * 105 : 80
-      const enemy = this.makeUnit(type, x, y, 'enemy')
-      this.enemies.push(enemy)
-      this.patrolRoutes.set(enemy.id, this.createPatrolRoute(enemy))
+      const fallback = enemySpawnAnchors[index % enemySpawnAnchors.length]
+      const warningAt = this.elapsed + index * .82
+      // 只有前一辆接入结束后才会确认此坐标；预警始终发生在确认后的短暂接入窗口内。
+      this.pendingEnemySpawns.push({ type, position: spawnPositions[index] ?? fallback, warningAt, readyAt: warningAt + .52, confirmed: false })
     })
+    this.deployPendingEnemies()
+  }
+
+  /** 每辆敌军先确认空位，再显示约 0.52 秒预警并接入；预警不会长期停留在被占用的出口。 */
+  private deployPendingEnemies() {
+    const pending = this.pendingEnemySpawns[0]
+    if (!pending || this.elapsed < pending.warningAt) return
+    if (!pending.confirmed) {
+      const finalSpawn = this.findClearSpawn(pending.position)
+      if (!finalSpawn) {
+        pending.warningAt = this.elapsed + .28
+        pending.readyAt = pending.warningAt + .52
+        return
+      }
+      pending.position = finalSpawn
+      pending.confirmed = true
+      pending.readyAt = this.elapsed + .52
+      return
+    }
+    if (this.elapsed < pending.readyAt) return
+    if (!this.isSpawnClear(pending.position)) {
+      pending.confirmed = false
+      pending.warningAt = this.elapsed + .18
+      pending.readyAt = pending.warningAt + .52
+      return
+    }
+    const enemy = this.makeUnit(pending.type, pending.position.x, pending.position.y, 'enemy')
+    enemy.disabled = .32
+    this.enemies.push(enemy)
+    this.waveDeployed += 1
+    this.spawnSignals.push({ x: pending.position.x, y: pending.position.y, type: pending.type, life: .72, maxLife: .72 })
+    this.patrolRoutes.set(enemy.id, this.createPatrolRoute(enemy))
+    this.pendingEnemySpawns.shift()
+  }
+
+  /** 根据关卡通路筛选并轮换出生锚点，同一批敌军优先保持 128 像素以上间距。 */
+  private getWaveSpawnPositions(count: number): Point[] {
+    const valid = this.getReachableSpawnCandidates()
+    const ordered = valid.map((_, index) => valid[(index + (this.wave * 3 + this.levelId * 2)) % valid.length])
+    const selected: Point[] = []
+    for (const minDistance of [128, 104, 82]) {
+      for (const point of ordered) {
+        if (selected.length >= count) break
+        if (selected.some((chosen) => Math.hypot(chosen.x - point.x, chosen.y - point.y) < minDistance)) continue
+        selected.push(point)
+      }
+      if (selected.length >= count) break
+    }
+    return selected
+  }
+
+  private getReachableSpawnCandidates() {
+    const gridCandidates: Point[] = []
+    // 锚点因各关附加墙体而不可达时，补充从通行网格中筛出的远端位置；不会把单位生到玩家身边或墙内。
+    for (let y = 66; y < WORLD_H - 48; y += 66) {
+      for (let x = 66; x < WORLD_W - 48; x += 66) {
+        if (Math.hypot(x - PLAYER_SPAWN.x, y - PLAYER_SPAWN.y) >= 360) gridCandidates.push({ x, y })
+      }
+    }
+    return [...enemySpawnAnchors, ...gridCandidates].filter((point) => this.isOpen(point, 30) && this.findGridPath(PLAYER_SPAWN, point))
+  }
+
+  private isSpawnClear(point: Point) {
+    return this.isOpen(point, 30) && Math.hypot(point.x - this.player.x, point.y - this.player.y) >= 360 && this.nearestEnemyDistance(point) >= 118
+  }
+
+  /** 只在预警开始前选择实际可用的最终坐标，保证随后不会因点位替换而产生视觉偏移。 */
+  private findClearSpawn(preferred: Point) {
+    const candidates = [preferred, ...this.getReachableSpawnCandidates()]
+      .filter((point, index, source) => source.findIndex((item) => item.x === point.x && item.y === point.y) === index)
+      .filter((point) => this.isSpawnClear(point))
+    if (candidates.length === 0) return null
+    return candidates.reduce((best, candidate) => this.nearestEnemyDistance(candidate) > this.nearestEnemyDistance(best) ? candidate : best)
+  }
+
+  private nearestEnemyDistance(point: Point, ignored?: Unit) {
+    const others = this.enemies.filter((enemy) => enemy !== ignored)
+    if (others.length === 0) return Number.POSITIVE_INFINITY
+    return Math.min(...others.map((enemy) => Math.hypot(enemy.x - point.x, enemy.y - point.y)))
   }
 
   private getWaveUnits(plan: EnemyType[]) {
@@ -255,6 +350,7 @@ export class BattleEngine {
 
   private update(dt: number) {
     this.elapsed += dt
+    this.deployPendingEnemies()
     this.updatePlayer(dt)
     this.updateEnemies(dt)
     this.updateShells(dt)
@@ -269,9 +365,18 @@ export class BattleEngine {
       explosion.life -= dt
       return explosion.life > 0
     })
+    this.spawnSignals = this.spawnSignals.filter((signal) => {
+      signal.life -= dt
+      return signal.life > 0
+    })
+    if (this.weaponSignal) {
+      this.weaponSignal.life -= dt
+      if (this.weaponSignal.life <= 0) this.weaponSignal = null
+    }
+    this.shake = Math.max(0, this.shake - dt * 3.8)
     this.player.flash = Math.max(0, this.player.flash - dt)
     if (this.player.hp <= 0) this.finish(false, 'WGD-01 已失去响应')
-    if (this.enemies.length === 0 && !this.ended) {
+    if (this.enemies.length === 0 && this.pendingEnemySpawns.length === 0 && !this.ended) {
       if (this.pendingWaveAt !== null && this.elapsed >= this.pendingWaveAt) {
         this.wave += 1
         this.pendingWaveAt = null
@@ -386,17 +491,32 @@ export class BattleEngine {
   private createPatrolRoute(enemy: Unit): PatrolRoute {
     const seed = [...enemy.id].reduce((total, char) => total + char.charCodeAt(0), 0)
     const direction = seed % 2 === 0 ? 1 : -1
-    const stride = enemy.type === 'scout' ? 172 : enemy.type === 'heavy' ? 108 : 138
-    const offsets = [
-      { x: -stride, y: 0 },
-      { x: -stride * .78, y: stride * .68 * direction },
-      { x: -stride * .18, y: stride * .94 * direction },
-      { x: stride * .42, y: stride * .36 * direction },
-    ]
-    const points = offsets
-      .map((offset) => ({ x: Math.max(48, Math.min(WORLD_W - 48, enemy.x + offset.x)), y: Math.max(48, Math.min(WORLD_H - 48, enemy.y + offset.y)) }))
-      .filter((point) => this.isOpen(point, 30))
-    return { points: points.length > 0 ? points : [{ x: enemy.x, y: enemy.y }], index: 0 }
+    const stride = enemy.type === 'scout' ? 244 : enemy.type === 'heavy' ? 176 : 210
+    const offsets = Array.from({ length: 16 }, (_, index) => {
+      const angle = (index / 16) * TAU + direction * .28
+      const distance = stride * (index % 3 === 0 ? 1.36 : index % 3 === 1 ? .88 : 1.1)
+      return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance }
+    })
+    const points: Point[] = []
+    for (const offset of offsets) {
+      const point = { x: Math.max(48, Math.min(WORLD_W - 48, enemy.x + offset.x)), y: Math.max(48, Math.min(WORLD_H - 48, enemy.y + offset.y)) }
+      const path = this.isOpen(point, 30) ? this.findGridPath({ x: enemy.x, y: enemy.y }, point) : null
+      if (!path || path.length < 2 || points.some((chosen) => Math.hypot(chosen.x - point.x, chosen.y - point.y) < 72)) continue
+      points.push(point)
+      if (points.length === 4) break
+    }
+    if (points.length < 3) {
+      const globalPoints = this.getReachableSpawnCandidates()
+        .filter((point) => Math.hypot(point.x - enemy.x, point.y - enemy.y) > 220)
+        .sort((a, b) => ((a.x * 17 + a.y * 11 + seed) % 997) - ((b.x * 17 + b.y * 11 + seed) % 997))
+      for (const point of globalPoints) {
+        const path = this.isOpen(point, 30) ? this.findGridPath({ x: enemy.x, y: enemy.y }, point) : null
+        if (!path || path.length < 5 || points.some((chosen) => Math.hypot(chosen.x - point.x, chosen.y - point.y) < 140)) continue
+        points.push(point)
+        if (points.length === 4) break
+      }
+    }
+    return { points: points.length > 0 ? points : [{ x: enemy.x, y: enemy.y }], index: 0, stalledFor: 0, lastPosition: { x: enemy.x, y: enemy.y } }
   }
 
   private patrolEnemy(enemy: Unit, dt: number) {
@@ -410,9 +530,39 @@ export class BattleEngine {
     const distance = Math.hypot(destination.x - enemy.x, destination.y - enemy.y)
     if (distance < 34) {
       route.index = (route.index + 1) % route.points.length
+      route.stalledFor = 0
+      route.lastPosition = { x: enemy.x, y: enemy.y }
       return
     }
-    this.moveEnemyToward(enemy, destination, dt)
+    const moved = this.moveEnemyToward(enemy, destination, dt)
+    const displacement = Math.hypot(enemy.x - route.lastPosition.x, enemy.y - route.lastPosition.y)
+    route.lastPosition = { x: enemy.x, y: enemy.y }
+    route.stalledFor = moved && displacement > .45 ? 0 : route.stalledFor + dt
+    if (route.stalledFor < .52) return
+    // 路径持续受阻时先安全侧移，再抛弃旧目标和缓存路径，防止墙角原地转向。
+    const recovery = this.findPatrolRecoveryPoint(enemy)
+    if (recovery) {
+      enemy.x = recovery.x
+      enemy.y = recovery.y
+      enemy.angle = Math.atan2(recovery.y - route.lastPosition.y, recovery.x - route.lastPosition.x)
+    }
+    this.enemyRoutes.delete(enemy.id)
+    this.patrolRoutes.set(enemy.id, this.createPatrolRoute(enemy))
+  }
+
+  private findPatrolRecoveryPoint(enemy: Unit) {
+    const seed = [...enemy.id].reduce((total, char) => total + char.charCodeAt(0), 0)
+    const candidates: Point[] = []
+    for (const distance of [72, 98, 124]) {
+      for (let index = 0; index < 8; index += 1) {
+        const angle = ((index + seed % 8) / 8) * TAU
+        const point = { x: enemy.x + Math.cos(angle) * distance, y: enemy.y + Math.sin(angle) * distance }
+        if (!this.isOpen(point, 30) || this.hitsEnemyUnit(point.x, point.y, 32, enemy) || this.lineHitsWall(enemy, point, 24)) continue
+        candidates.push(point)
+      }
+    }
+    if (candidates.length === 0) return null
+    return candidates.reduce((best, candidate) => this.nearestEnemyDistance(candidate, enemy) > this.nearestEnemyDistance(best, enemy) ? candidate : best)
   }
 
   private findTacticalPosition(enemy: Unit, target: Point, profile: TacticalProfile) {
@@ -438,7 +588,7 @@ export class BattleEngine {
   }
 
   private findSeparationDestination(enemy: Unit) {
-    const closeAllies = this.enemies.filter((ally) => ally !== enemy && Math.hypot(ally.x - enemy.x, ally.y - enemy.y) < 74)
+    const closeAllies = this.enemies.filter((ally) => ally !== enemy && Math.hypot(ally.x - enemy.x, ally.y - enemy.y) < 108)
     if (closeAllies.length === 0) return null
     let dx = 0
     let dy = 0
@@ -448,8 +598,12 @@ export class BattleEngine {
       dy += (enemy.y - ally.y) / distance
     })
     const length = Math.hypot(dx, dy) || 1
-    const candidate = { x: enemy.x + (dx / length) * 96, y: enemy.y + (dy / length) * 96 }
-    return this.isOpen(candidate, 30) ? candidate : null
+    const baseAngle = Math.atan2(dy / length, dx / length)
+    const candidates = [0, Math.PI / 4, -Math.PI / 4, Math.PI / 2, -Math.PI / 2, Math.PI]
+      .map((offset) => ({ x: enemy.x + Math.cos(baseAngle + offset) * 118, y: enemy.y + Math.sin(baseAngle + offset) * 118 }))
+      .filter((candidate) => this.isOpen(candidate, 30) && !this.hitsEnemyUnit(candidate.x, candidate.y, 32, enemy))
+    if (candidates.length === 0) return null
+    return candidates.reduce((best, candidate) => this.nearestEnemyDistance(candidate, enemy) > this.nearestEnemyDistance(best, enemy) ? candidate : best)
   }
 
   private findDodgeDestination(enemy: Unit) {
@@ -492,7 +646,7 @@ export class BattleEngine {
     enemy.y += Math.sin(angle) * step
     enemy.angle = angle
     this.keepInBounds(enemy)
-    if (this.hitsWall(enemy.x, enemy.y, 28)) {
+    if (this.hitsWall(enemy.x, enemy.y, 28) || this.hitsEnemyUnit(enemy.x, enemy.y, 32, enemy, previous)) {
       Object.assign(enemy, previous)
       this.enemyRoutes.delete(enemy.id)
     }
@@ -539,9 +693,10 @@ export class BattleEngine {
     enemy.y += Math.sin(angle) * speed * dt
     enemy.angle = angle
     this.keepInBounds(enemy)
-    if (this.hitsWall(enemy.x, enemy.y, 28)) {
+    if (this.hitsWall(enemy.x, enemy.y, 28) || this.hitsEnemyUnit(enemy.x, enemy.y, 32, enemy, previous)) {
       Object.assign(enemy, previous)
       this.enemyRoutes.delete(enemy.id)
+      let escaped = false
       const turn = enemy.id.charCodeAt(enemy.id.length - 1) % 2 === 0 ? 1 : -1
       for (const escapeAngle of [angle + turn * Math.PI / 2, angle - turn * Math.PI / 2, angle + Math.PI]) {
         const candidate = {
@@ -550,14 +705,17 @@ export class BattleEngine {
         }
         candidate.x = Math.max(30, Math.min(WORLD_W - 30, candidate.x))
         candidate.y = Math.max(30, Math.min(WORLD_H - 30, candidate.y))
-        if (!this.hitsWall(candidate.x, candidate.y, 28)) {
+        if (!this.hitsWall(candidate.x, candidate.y, 28) && !this.hitsEnemyUnit(candidate.x, candidate.y, 32, enemy, previous)) {
           enemy.x = candidate.x
           enemy.y = candidate.y
           enemy.angle = escapeAngle
+          escaped = true
           break
         }
       }
+      return escaped
     }
+    return Math.hypot(enemy.x - previous.x, enemy.y - previous.y) > .45
   }
 
   private getEnemyRoute(enemy: Unit, destination: Point) {
@@ -622,6 +780,17 @@ export class BattleEngine {
 
   private isOpen(point: Point, radius: number) {
     return point.x >= radius && point.x <= WORLD_W - radius && point.y >= radius && point.y <= WORLD_H - radius && !this.hitsWall(point.x, point.y, radius)
+  }
+
+  private hitsEnemyUnit(x: number, y: number, radius: number, ignored?: Unit, from?: Point) {
+    return this.enemies.some((enemy) => {
+      if (enemy === ignored) return false
+      const nextDistance = Math.hypot(enemy.x - x, enemy.y - y)
+      if (nextDistance >= radius * 2) return false
+      // 已经重叠的单位只要在拉开距离，就允许继续脱离，避免彼此卡在同一格。
+      if (from && nextDistance > Math.hypot(enemy.x - from.x, enemy.y - from.y) + .2) return false
+      return true
+    })
   }
 
   private fire(unit: Unit, weapon: ProjectileKind) {
@@ -696,6 +865,7 @@ export class BattleEngine {
         }
         if (shell.weapon === 'grenade' && !wall.steel) {
           wall.hp -= 1
+          this.shake = Math.max(this.shake, .12)
           this.burst(shell.x, shell.y, wall.hp <= 0 ? '#e8b069' : '#f2d4a4', wall.hp <= 0 ? 22 : 9)
           this.onSound?.(wall.hp <= 0 ? 'break' : 'hit')
           if (wall.hp <= 0) this.walls = this.walls.filter((item) => item !== wall)
@@ -723,6 +893,7 @@ export class BattleEngine {
         if (Math.hypot(this.player.x - shell.x, this.player.y - shell.y) < 36) {
           this.player.hp -= shell.damage
           this.player.flash = 0.3
+          this.shake = Math.max(this.shake, .2)
           this.burst(shell.x, shell.y, '#ffcf90', 14)
           this.onSound?.('alarm')
           return false
@@ -740,6 +911,7 @@ export class BattleEngine {
       this.destroyed += 1
       this.enemies = this.enemies.filter((item) => item !== enemy)
       const heavy = enemy.type === 'heavy'
+      this.shake = Math.max(this.shake, heavy ? .3 : .12)
       this.explosions.push({ x: enemy.x, y: enemy.y, life: heavy ? 0.72 : 0.5, maxLife: heavy ? 0.72 : 0.5, maxRadius: heavy ? 82 : 58, heavy })
       this.burst(enemy.x, enemy.y, heavy ? '#ff8a3d' : '#e45b35', heavy ? 48 : 30)
       this.onSound?.('explosion')
@@ -771,12 +943,12 @@ export class BattleEngine {
     if (this.ended) return
     this.ended = true
     this.paused = true
-    this.onResult({ won, reason, levelId: this.levelId, wave: this.wave, destroyed: this.destroyed, elapsed: this.elapsed })
+    this.onResult({ won, reason, levelId: this.levelId, wave: this.wave, destroyed: this.destroyed, elapsed: this.elapsed, playerHp: this.player.hp, playerMaxHp: this.player.maxHp })
   }
 
   private emitSnapshot(message: string) {
     this.snapshotAt = this.elapsed
-    this.onSnapshot({ playerHp: this.player.hp, playerMaxHp: this.player.maxHp, enemies: this.enemies.length, wave: this.wave, weapon: this.weapon, unlockedWeapons: this.unlockedWeapons, message, elapsed: this.elapsed })
+    this.onSnapshot({ playerHp: this.player.hp, playerMaxHp: this.player.maxHp, enemies: this.enemies.length + this.pendingEnemySpawns.length, wave: this.wave, waveDeployed: this.waveDeployed, waveTotal: this.waveTotal, paused: this.paused, weapon: this.weapon, unlockedWeapons: this.unlockedWeapons, message, elapsed: this.elapsed })
   }
 
   private render() {
@@ -789,6 +961,10 @@ export class BattleEngine {
     ctx.save()
     ctx.translate(offsetX, offsetY)
     ctx.scale(scale, scale)
+    if (this.shake > 0) {
+      const amplitude = this.shake * 18
+      ctx.translate(Math.sin(this.elapsed * 75) * amplitude, Math.cos(this.elapsed * 94) * amplitude * .68)
+    }
     const level = getLevel(this.levelId)
     ctx.fillStyle = level.night ? '#092c2a' : '#1c6b58'
     ctx.fillRect(0, 0, WORLD_W, WORLD_H)
@@ -801,9 +977,13 @@ export class BattleEngine {
     ctx.fillRect(0, 0, WORLD_W, WORLD_H)
     this.drawLangjianWatermark(ctx, Boolean(level.night))
     this.walls.forEach((wall) => this.drawWall(ctx, wall))
+    this.drawThreatIndicators(ctx)
+    this.drawSpawnWarnings(ctx)
+    this.drawSpawnSignals(ctx)
     this.shells.forEach((shell) => this.drawShell(ctx, shell))
     this.enemies.forEach((enemy) => this.drawTank(ctx, enemy))
     this.drawTank(ctx, this.player)
+    this.drawWeaponSignal(ctx)
     this.explosions.forEach((explosion) => this.drawExplosion(ctx, explosion))
     this.particles.forEach((particle) => {
       ctx.globalAlpha = Math.max(0, particle.life / particle.maxLife)
@@ -815,6 +995,99 @@ export class BattleEngine {
       ctx.fillStyle = 'rgba(4, 30, 28, .28)'
       ctx.fillRect(0, 0, WORLD_W, WORLD_H)
     }
+    ctx.restore()
+  }
+
+  /** 敌军接入前显示短暂脉冲警示，帮助玩家判断下一辆敌军的入场位置。 */
+  private drawSpawnWarnings(ctx: CanvasRenderingContext2D) {
+    const warnings = this.pendingEnemySpawns.slice(0, 1).filter((pending) => pending.confirmed && pending.readyAt >= this.elapsed)
+    if (warnings.length === 0) return
+    warnings.forEach((pending, index) => {
+      const remaining = Math.max(0, pending.readyAt - this.elapsed)
+      const progress = 1 - remaining / .52
+      const pulse = 46 + ((this.elapsed * 3.4 + index * .8) % 1) * 22
+      ctx.save()
+      ctx.globalAlpha = .18 + progress * .26
+      ctx.fillStyle = '#e46d57'
+      ctx.beginPath(); ctx.arc(pending.position.x, pending.position.y, 34, 0, TAU); ctx.fill()
+      ctx.globalAlpha = .62 + progress * .3
+      ctx.strokeStyle = '#ffd276'
+      ctx.lineWidth = 2.5
+      ctx.setLineDash([7, 6])
+      ctx.lineDashOffset = -this.elapsed * 38
+      ctx.beginPath(); ctx.arc(pending.position.x, pending.position.y, pulse, 0, TAU); ctx.stroke()
+      ctx.setLineDash([])
+      ctx.fillStyle = '#fff1c9'
+      ctx.font = '700 11px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillText(`信号接入 · ${pending.type.toUpperCase()}`, pending.position.x, pending.position.y - pulse - 10)
+      ctx.restore()
+    })
+  }
+
+  /** 接入完成后在同一最终坐标保留短暂标记，避免移动中的坦克被误判为从别处出现。 */
+  private drawSpawnSignals(ctx: CanvasRenderingContext2D) {
+    this.spawnSignals.forEach((signal) => {
+      const progress = 1 - signal.life / signal.maxLife
+      const radius = 34 + progress * 44
+      ctx.save()
+      ctx.globalAlpha = Math.max(0, 1 - progress) * .85
+      ctx.strokeStyle = '#fff0a3'
+      ctx.lineWidth = 3
+      ctx.beginPath(); ctx.arc(signal.x, signal.y, radius, 0, TAU); ctx.stroke()
+      ctx.globalAlpha = Math.max(0, 1 - progress) * .95
+      ctx.fillStyle = '#ffce79'
+      ctx.font = '700 11px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillText(`接入完成 · ${signal.type.toUpperCase()}`, signal.x, signal.y - radius - 9)
+      ctx.restore()
+    })
+  }
+
+  /** 在高危攻击范围内用不同颜色提示激光、散弹与弹射威胁。 */
+  private drawThreatIndicators(ctx: CanvasRenderingContext2D) {
+    this.enemies.forEach((enemy) => {
+      const distance = Math.hypot(enemy.x - this.player.x, enemy.y - this.player.y)
+      if (enemy.type === 'laser' && distance < 560) {
+        ctx.save()
+        ctx.globalAlpha = .45
+        ctx.strokeStyle = '#79eff4'
+        ctx.lineWidth = 2
+        ctx.setLineDash([9, 7])
+        ctx.lineDashOffset = -this.elapsed * 44
+        ctx.beginPath(); ctx.moveTo(enemy.x, enemy.y); ctx.lineTo(this.player.x, this.player.y); ctx.stroke()
+        ctx.setLineDash([])
+        ctx.fillStyle = '#c7feff'; ctx.font = '700 10px sans-serif'; ctx.textAlign = 'center'
+        ctx.fillText('激光锁定', this.player.x, this.player.y - 54)
+        ctx.restore()
+      }
+      if (enemy.type === 'scatter' && distance < 330) {
+        ctx.save(); ctx.globalAlpha = .32; ctx.strokeStyle = '#ffd468'; ctx.lineWidth = 2
+        ctx.beginPath(); ctx.arc(enemy.x, enemy.y, 102, 0, TAU); ctx.stroke()
+        ctx.fillStyle = '#ffe7a5'; ctx.font = '700 10px sans-serif'; ctx.textAlign = 'center'
+        ctx.fillText('散弹近距区', enemy.x, enemy.y - 114); ctx.restore()
+      }
+      if (enemy.type === 'ricochet' && distance < 430) {
+        ctx.save(); ctx.globalAlpha = .38; ctx.strokeStyle = '#d6a6ff'; ctx.lineWidth = 2
+        ctx.setLineDash([5, 5]); ctx.beginPath(); ctx.arc(enemy.x, enemy.y, 62, 0, TAU); ctx.stroke(); ctx.setLineDash([])
+        ctx.fillStyle = '#f0d7ff'; ctx.font = '700 10px sans-serif'; ctx.textAlign = 'center'
+        ctx.fillText('弹射警戒', enemy.x, enemy.y - 74); ctx.restore()
+      }
+    })
+  }
+
+  /** 玩家切换武器后显示短暂色环，提供不遮挡瞄准的装备反馈。 */
+  private drawWeaponSignal(ctx: CanvasRenderingContext2D) {
+    if (!this.weaponSignal) return
+    const progress = 1 - this.weaponSignal.life / this.weaponSignal.maxLife
+    const color = this.weaponSignal.weapon === 'grenade' ? '#f1a34e' : this.weaponSignal.weapon === 'pulse' ? '#7ce8ef' : '#ffe79b'
+    ctx.save()
+    ctx.globalAlpha = Math.max(0, 1 - progress) * .82
+    ctx.strokeStyle = color
+    ctx.lineWidth = 3
+    ctx.beginPath(); ctx.arc(this.player.x, this.player.y, 42 + progress * 34, 0, TAU); ctx.stroke()
+    ctx.fillStyle = color; ctx.font = '700 10px sans-serif'; ctx.textAlign = 'center'
+    ctx.fillText(this.weaponSignal.weapon === 'grenade' ? '爆破榴弹就绪' : this.weaponSignal.weapon === 'pulse' ? '战术脉冲就绪' : '训练主炮就绪', this.player.x, this.player.y - 66)
     ctx.restore()
   }
 

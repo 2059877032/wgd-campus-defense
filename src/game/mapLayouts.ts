@@ -3,6 +3,16 @@ export type WallLayout = { x: number; y: number; w: number; h: number; steel?: b
 const brick = (x: number, y: number, w: number, h: number, label?: string): WallLayout => ({ x, y, w, h, label })
 const steel = (x: number, y: number, w: number, h: number): WallLayout => ({ x, y, w, h, steel: true })
 
+/**
+ * 敌军入场锚点：覆盖上方、右侧与远端侧翼。
+ * BattleEngine 会按当前关卡的障碍物、可达性和彼此间距再次筛选，避免同一批单位挤在一处。
+ */
+export const enemySpawnAnchors = [
+  { x: 1180, y: 90 }, { x: 1000, y: 90 }, { x: 820, y: 90 }, { x: 630, y: 90 }, { x: 430, y: 90 }, { x: 220, y: 105 },
+  { x: 1200, y: 270 }, { x: 875, y: 250 }, { x: 700, y: 470 },
+  { x: 1170, y: 620 }, { x: 1015, y: 660 }, { x: 805, y: 660 }, { x: 600, y: 685 }, { x: 365, y: 665 },
+] as const
+
 const trainingField = (): WallLayout[] => [
   brick(90, 215, 145, 24), steel(255, 275, 26, 120), brick(85, 445, 150, 24),
   brick(320, 505, 165, 26), steel(480, 355, 26, 140), brick(320, 330, 120, 26),

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import { BattleEngine } from './game/BattleEngine'
+import { emptyEndlessRecord, mergeEndlessRecord, type EndlessRecord } from './game/endlessRecord'
 import { getLevel, levels } from './game/levels'
+import { scoreMission } from './game/scoring'
 import type { BattleResult, BattleSnapshot, Weapon } from './game/types'
 
 type Screen = 'title' | 'select' | 'briefing' | 'battle' | 'result'
@@ -13,6 +15,9 @@ const emptySnapshot: BattleSnapshot = {
   playerMaxHp: 3,
   enemies: 0,
   wave: 1,
+  waveDeployed: 0,
+  waveTotal: 0,
+  paused: true,
   weapon: 'cannon',
   unlockedWeapons: 1,
   message: '系统待机中',
@@ -38,6 +43,25 @@ function playTone(kind: 'fire' | 'hit' | 'break' | 'alarm' | 'select' | 'explosi
   }
 }
 
+const enemyGuide = [
+  { key: 'standard', name: '标准单位', note: '稳定直射，适合练习走位', color: '#df7561' },
+  { key: 'scout', name: '侦察单位', note: '高速绕侧，警戒范围更广', color: '#5aa1d3' },
+  { key: 'heavy', name: '重装单位', note: '高血量、火力沉重', color: '#b45b60' },
+  { key: 'laser', name: '激光单位', note: '穿墙直线攻击，注意青色锁线', color: '#77e7ee' },
+  { key: 'scatter', name: '散弹单位', note: '近距离危险，避开黄色范围', color: '#f2c65a' },
+  { key: 'ricochet', name: '弹射单位', note: '炮弹借墙反弹，注意紫色警戒', color: '#c99cf4' },
+]
+
+function loadEndlessRecord(): EndlessRecord {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('wgd-campus-defense-endless-record') || '') as EndlessRecord
+    if (Number.isFinite(parsed.wave) && Number.isFinite(parsed.destroyed) && Number.isFinite(parsed.elapsed)) return parsed
+  } catch {
+    // 首次进入或旧格式记录无效时使用空记录。
+  }
+  return emptyEndlessRecord
+}
+
 function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const engineRef = useRef<BattleEngine | null>(null)
@@ -50,6 +74,8 @@ function App() {
   const unlockedRef = useRef(unlocked)
   const [snapshot, setSnapshot] = useState<BattleSnapshot>(emptySnapshot)
   const [result, setResult] = useState<BattleResult | null>(null)
+  const [pauseOpen, setPauseOpen] = useState(false)
+  const [endlessRecord, setEndlessRecord] = useState<EndlessRecord>(loadEndlessRecord)
 
   useEffect(() => {
     soundOnRef.current = soundOn
@@ -97,10 +123,18 @@ function App() {
       onSnapshot: setSnapshot,
       onResult: (nextResult) => {
         setResult(nextResult)
+        setPauseOpen(false)
         if (nextResult.won && nextResult.levelId < 6) {
           const next = Math.max(unlockedRef.current, nextResult.levelId + 1)
           setUnlocked(next)
           localStorage.setItem('wgd-campus-defense-unlocked', String(next))
+        }
+        if (nextResult.levelId === 6) {
+          setEndlessRecord((previous) => {
+            const next = mergeEndlessRecord(previous, nextResult)
+            localStorage.setItem('wgd-campus-defense-endless-record', JSON.stringify(next))
+            return next
+          })
         }
         setScreen('result')
       },
@@ -113,6 +147,7 @@ function App() {
   const level = getLevel(selectedLevel)
   const isEndlessUnlocked = unlocked >= 6
   const weaponUnlocked = selectedLevel >= 4 ? 3 : selectedLevel >= 3 ? 2 : 1
+  const missionGrade = result ? scoreMission(result, getLevel(result.levelId).enemyPlan.length) : null
 
   const chooseLevel = (id: number) => {
     if (id === 6 && !isEndlessUnlocked) return
@@ -130,16 +165,26 @@ function App() {
     const weaponCount = selectedLevel === 6 ? 3 : weaponUnlocked
     engineRef.current?.loadLevel(selectedLevel, weaponCount)
     engineRef.current?.start()
+    setPauseOpen(false)
     startBackgroundMusic()
     setScreen('battle')
   }
 
   const quitToSelect = () => {
     engineRef.current?.togglePause()
+    setPauseOpen(false)
     setScreen('select')
   }
 
   const useWeapon = (weapon: Weapon) => engineRef.current?.setWeapon(weapon)
+  const pauseBattle = () => {
+    engineRef.current?.togglePause()
+    setPauseOpen(true)
+  }
+  const resumeBattle = () => {
+    engineRef.current?.togglePause()
+    setPauseOpen(false)
+  }
 
   return (
     <main className={`game-shell screen-${screen}`}>
@@ -187,7 +232,7 @@ function App() {
               </button>
             })}
             <button disabled={!isEndlessUnlocked} className={`night-row ${selectedLevel === 6 ? 'active' : ''}`} onClick={() => chooseLevel(6)}>
-              <span>夜间警报 / 无尽挑战</span><b>{isEndlessUnlocked ? 'ONLINE' : '通关主线后解锁'}</b>
+              <span>夜间警报 / 无尽挑战</span><b>{isEndlessUnlocked ? `ONLINE · 最高 ${endlessRecord.wave} 波` : '通关主线后解锁'}</b>
             </button>
           </aside>
           <article className="mission-preview" style={{ backgroundImage: `linear-gradient(90deg, rgba(7,45,38,.88) 0%, rgba(7,45,38,.3) 55%, rgba(7,45,38,.02)), url(${asset(level.mapImage)})` }}>
@@ -216,7 +261,8 @@ function App() {
         </section>
       )}
 
-      {screen === 'battle' && <BattleHud snapshot={snapshot} onWeapon={useWeapon} onPause={() => engineRef.current?.togglePause()} onQuit={quitToSelect} />}
+      {screen === 'battle' && <BattleHud snapshot={snapshot} onWeapon={useWeapon} onPause={pauseBattle} onQuit={quitToSelect} />}
+      {screen === 'battle' && pauseOpen && <PausePanel levelTitle={level.title} objective={level.objective} endlessRecord={endlessRecord} onResume={resumeBattle} onQuit={quitToSelect} />}
 
       {screen === 'result' && result && (
         <section className="overlay-center">
@@ -224,7 +270,9 @@ function App() {
             <p className="eyebrow">{result.won ? '区域权限恢复' : '防线状态异常'}</p>
             <h2>{result.won ? '任务完成' : '任务失败'}</h2>
             <p>{result.reason}</p>
+            {missionGrade && <section className={`mission-grade grade-${missionGrade.letter.toLowerCase()}`} aria-label={`任务评级 ${missionGrade.letter}`}><span>MISSION GRADE</span><strong>{missionGrade.letter}</strong><div><b>{missionGrade.score} / 100</b><p>{missionGrade.note}</p></div></section>}
             <div className="result-stats"><span>击毁单位 <b>{result.destroyed}</b></span><span>任务状态 <b>{result.won ? '完成' : '中断'}</b></span><span>{result.levelId === 6 ? '坚持波次' : '战役耗时'} <b>{result.levelId === 6 ? `${result.wave} 波` : `${Math.round(result.elapsed)} 秒`}</b></span></div>
+            {result.levelId === 6 && <section className="endless-record"><span>夜间档案 / BEST RECORD</span><b>最高 {endlessRecord.wave} 波 · {endlessRecord.destroyed} 击毁 · {Math.round(endlessRecord.elapsed)} 秒</b></section>}
             <p className="after-action">{result.won ? getLevel(result.levelId).afterAction : '系统将重新载入本区域的安全协议。'}</p>
             <div className="button-row"><button className="secondary-button" onClick={() => setScreen('select')}>返回目录</button><button className="primary-button" onClick={() => { engineRef.current?.restart(); setScreen('battle') }}>再次部署 <span>›</span></button></div>
           </article>
@@ -241,14 +289,18 @@ function BattleHud({ snapshot, onWeapon, onPause, onQuit }: { snapshot: BattleSn
     { key: 'pulse', index: 3, name: '战术脉冲', note: '范围停滞' },
   ]
   return <>
-    <section className="mission-hud"><p>{snapshot.message || '区域权限回收中'}</p><span>第 {snapshot.wave} 波 · 剩余敌军 <b>{String(snapshot.enemies).padStart(2, '0')}</b></span></section>
+    <section className="mission-hud"><p>{snapshot.message || '区域权限回收中'}</p><span>第 {snapshot.wave} 波 · 剩余敌军 <b>{String(snapshot.enemies).padStart(2, '0')}</b></span><div className="wave-progress"><small>本波接入 {snapshot.waveDeployed} / {snapshot.waveTotal || '?'}</small><i><b style={{ width: `${Math.min(100, (snapshot.waveDeployed / Math.max(1, snapshot.waveTotal)) * 100)}%` }} /></i></div></section>
     <section className="battle-actions"><button className="small-control" onClick={onPause}>暂停</button><button className="small-control" onClick={onQuit}>退出</button></section>
     <section className="player-hud"><p>WGD-01 / 玩家状态</p><div className="health-pips">{Array.from({ length: snapshot.playerMaxHp }, (_, index) => <i key={index} className={index < snapshot.playerHp ? 'on' : ''} />)}</div></section>
     <section className="weapon-hud">{weaponCards.map((item) => {
       const isUnlocked = item.index <= snapshot.unlockedWeapons
-      return <button key={item.key} disabled={!isUnlocked} className={`${snapshot.weapon === item.key ? 'active' : ''} ${!isUnlocked ? 'locked' : ''}`} onClick={() => onWeapon(item.key)}><small>{item.index} / WEAPON</small><b>{isUnlocked ? item.name : 'LOCKED'}</b><em>{isUnlocked ? item.note : '等待授权'}</em></button>
+      return <button key={item.key} disabled={!isUnlocked} className={`${snapshot.weapon === item.key ? 'active' : ''} weapon-${item.key} ${!isUnlocked ? 'locked' : ''}`} onClick={() => onWeapon(item.key)}><small>{item.index} / WEAPON</small><b>{isUnlocked ? item.name : 'LOCKED'}</b><em>{isUnlocked ? item.note : '等待授权'}</em></button>
     })}</section>
   </>
+}
+
+function PausePanel({ levelTitle, objective, endlessRecord, onResume, onQuit }: { levelTitle: string; objective: string; endlessRecord: EndlessRecord; onResume: () => void; onQuit: () => void }) {
+  return <section className="pause-overlay" aria-label="暂停面板"><article className="archive-panel pause-card"><p className="eyebrow">TACTICAL PAUSE / 演训暂停</p><h2>{levelTitle}</h2><p className="pause-objective">{objective}</p><div className="pause-columns"><section><h3>操作速查</h3><p><kbd>W A S D</kbd> 移动坦克</p><p><kbd>鼠标</kbd> 调整炮管</p><p><kbd>左键 / 空格</kbd> 发射</p><p><kbd>1 / 2 / 3</kbd> 切换武器</p></section><section><h3>敌军图例</h3><div className="enemy-guide">{enemyGuide.map((item) => <div key={item.key}><i style={{ background: item.color }} /><span><b>{item.name}</b><small>{item.note}</small></span></div>)}</div></section></div><div className="pause-record"><span>夜间档案</span><b>最高 {endlessRecord.wave} 波 · {endlessRecord.destroyed} 击毁 · {Math.round(endlessRecord.elapsed)} 秒</b></div><div className="button-row"><button className="secondary-button" onClick={onQuit}>返回目录</button><button className="primary-button" onClick={onResume}>继续战斗 <span>›</span></button></div></article></section>
 }
 
 export default App

@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "verify:maps": "node --experimental-strip-types scripts/verify-level1-path.mjs",
+    "verify:score": "node --experimental-strip-types scripts/verify-scoring.mjs",
+    "verify:endless-record": "node --experimental-strip-types scripts/verify-endless-record.mjs",
+    "verify:spawn-timing": "node scripts/verify-spawn-timing.mjs",
     "check": "tsc --noEmit",
     "build": "tsc -b && vite build",
     "lint": "oxlint",

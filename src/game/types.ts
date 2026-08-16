@@ -7,6 +7,9 @@ export type BattleSnapshot = {
   playerMaxHp: number
   enemies: number
   wave: number
+  waveDeployed: number
+  waveTotal: number
+  paused: boolean
   weapon: Weapon
   unlockedWeapons: number
   message: string
@@ -20,6 +23,8 @@ export type BattleResult = {
   wave: number
   destroyed: number
   elapsed: number
+  playerHp: number
+  playerMaxHp: number
 }
 
 export type Unit = {
